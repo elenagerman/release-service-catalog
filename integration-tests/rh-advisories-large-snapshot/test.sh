@@ -15,6 +15,14 @@
 # --- Script Directory ---
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Must match spec.data.fileUpdates in resources/managed/rpa.yaml.
+# Unique to this suite: the static image pool reuses the same digest, so
+# leftover open MRs against this dummy App Interface file are reused and
+# currently crash bash run-file-updates (jq fromjson on mixed jsonBuildInfo).
+# Other e2e suites build unique images and do not need this cleanup.
+readonly FILE_UPDATES_GITLAB_REPO="https://gitlab.cee.redhat.com/hacbs-release-tests/app-interface/"
+readonly FILE_UPDATES_PATH="data/teams/stonesoup/users/shebert.yml"
+
 # --- Global Script Variables (Defaults) ---
 CLEANUP="true"
 NO_CVE="true"
@@ -71,6 +79,19 @@ CONSOLE_URL="${CONSOLE_URL%/}"
 # Explicit allowlist for envsubst — prevents corrupting Ansible vault markers ($ANSIBLE_VAULT...).
 # Add new template variables here.
 readonly ENVSUBST_ALLOWLIST='$application_name $component_branch $component_git_url $component_name $ec_public_key_ref $managed_namespace $managed_sa_name $originating_tool $release_plan_admission_name $release_plan_name $tenant_namespace $tenant_sa_name $RELEASE_CATALOG_GIT_REVISION $RELEASE_CATALOG_GIT_URL $LARGE_SNAPSHOT_TIMEOUT'
+
+# Close leftover file-updates MRs for this suite only so process-file-updates
+# opens a new MR instead of reusing one (which currently crashes jq fromjson).
+# Best-effort.
+close_leftover_file_update_mrs() {
+    local secret_yaml="${SCRIPT_DIR}/resources/managed/secrets/managed-secrets.yaml"
+    echo "🗑️  Closing leftover GitLab file-updates MRs for ${FILE_UPDATES_PATH} ..."
+    FILE_UPDATES_SECRET_YAML="${secret_yaml}" \
+    FILE_UPDATES_SECRET_NAMESPACE="${managed_namespace:-}" \
+        "${SCRIPT_DIR}/utils/close-leftover-file-update-mrs.sh" \
+            "${FILE_UPDATES_GITLAB_REPO}" "${FILE_UPDATES_PATH}" \
+        || echo "   ⚠ Failed to close leftover GitLab file-updates MRs" >&2
+}
 
 # Cleanup function for temporary directory
 cleanup_tmpdir() {
@@ -778,6 +799,10 @@ cleanup_resources() {
         echo "Performing cleanup..."
         set +eo pipefail
 
+        # Close GitLab file-updates MRs before deleting cluster secrets they
+        # were created with. Safe if decrypt_secrets has not run yet.
+        close_leftover_file_update_mrs
+
         # Delete the GitHub repository created by create_github_repository().
         # Mirrors the behavior of the shared cleanup_resources in test-functions.sh.
         if [ -n "${component_repo_name:-}" ]; then
@@ -1041,6 +1066,9 @@ create_kubernetes_resources() {
         return 1
     fi
 
+    # Drop leftover MRs from previous runs before this release hits file-updates.
+    close_leftover_file_update_mrs
+
     # Create temp directory for resources (global for cleanup trap)
     tmpDir=$(mktemp -d)
     if [ $? -ne 0 ] || [ -z "${tmpDir}" ]; then
@@ -1192,6 +1220,11 @@ wait_for_releases() {
 
     echo "Waiting for release to start processing..." >&2
     wait_for_release_to_start || log_error "Failed to wait for release to start"
+
+    # File-updates runs late in the managed pipeline. Re-check now so a leftover
+    # MR (including one left by a concurrent suite) cannot be reused.
+    echo "Verifying no leftover file-updates MRs before run-file-updates..." >&2
+    close_leftover_file_update_mrs
 
     # Export variables expected by verify_release_contents
     export RELEASE_NAME="${release_name}"
